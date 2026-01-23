@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from .models import ChatRequest, ChatResponse, AdminRoleRequest
 from .agent import agent_loop, save_history
-from .db import admin_roles_col
+from .db import admin_roles_col,history_col
 from datetime import datetime
 
 app = FastAPI(title="Ollama + MongoDB Atlas Role-Based Agent (Modular)")
@@ -21,3 +21,16 @@ def set_admin_role(req: AdminRoleRequest):
         upsert=True
     )
     return {"ok": True}
+
+@app.get("/history/{user_id}")
+def get_history(user_id: str, limit: int = 50):
+    docs = list(
+        history_col.find({"user_id": user_id})
+        .sort("created_at", -1)
+        .limit(limit)
+    )
+    for d in docs:
+        d["_id"] = str(d["_id"])
+        if "created_at" in d:
+            d["created_at"] = str(d["created_at"])
+    return {"items": list(reversed(docs))}

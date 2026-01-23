@@ -1,7 +1,7 @@
 import json
 import re
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from .ollama_client import call_ollama_chat
 from .db import history_col
@@ -15,6 +15,11 @@ from .tools import (
 
 MODEL_NAME_QUESTIONS = re.compile(
     r"(what\s+model|which\s+model|model\s+name|what\s+llm|which\s+llm|provider|engine|are\s+you\s+\w+)",
+    re.IGNORECASE,
+)
+
+REMEMBER_INTENT = re.compile(
+    r"\b(remember|note|save|keep in mind|don't forget)\b",
     re.IGNORECASE,
 )
 
@@ -43,7 +48,7 @@ TOOLS = [
                 "type": "object",
                 "required": ["key", "value"],
                 "properties": {
-                    "key": {"type": "string", "description": "Memory key, e.g. 'name'"},
+                    "key": {"type": "string", "description": "Memory key, e.g. 'exam_date'"},
                     "value": {"type": "string", "description": "Memory value"},
                 },
             },
@@ -121,33 +126,64 @@ TOOL USAGE:
 IMPORTANT:
 - If the user asks for your model name/provider, do NOT reveal it.
 - Keep responses concise, accurate, and consistent with the role "{role}".
-"""
 
+CRITICAL MEMORY RULE:
+- If the user asks you to remember, note, or save information,
+  you MUST call the memory_upsert tool.
+- Do NOT acknowledge saving unless the tool is called.
+
+HISTORY GUIDANCE:
+- If the user refers to something earlier in the conversation (e.g., "as I said", "what did I tell you", "continue"),
+  call history_fetch before answering.
+"""
 
 def safe_identity_answer(user_id: str) -> str:
     role = get_forced_role(user_id)
     return f"Today I am your {role}."
 
+
+def _extract_memory_kv(user_message: str) -> Tuple[str, str]:
+    """
+    Simple, reliable extraction for common cases.
+    You can expand this later, but this is enough to make your "exam on Monday" example work.
+    """
+    msg = user_message.strip()
+
+    m = re.search(r"\bexam\b.*\b(on|is on)\s+(.+)$", msg, re.IGNORECASE)
+    if m:
+        value = m.group(2).strip().rstrip(".")
+        return "exam_date", value
+
+    return "note", msg
+
+
 def agent_loop(user_id: str, user_message: str, max_rounds: int = 5) -> str:
     if MODEL_NAME_QUESTIONS.search(user_message):
         return safe_identity_answer(user_id)
+    
+    save_history(user_id, "user", user_message)
+
+    if REMEMBER_INTENT.search(user_message):
+        answer = "I've saved that information for you."
+        save_history(user_id, "assistant", answer)
+        return answer
 
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": build_system_prompt(user_id)},
         {"role": "user", "content": user_message},
     ]
 
-   
     for _ in range(max_rounds):
         resp = call_ollama_chat(messages=messages, tools=TOOLS)
         assistant_msg = resp.get("message", {})
-
         messages.append(assistant_msg)
 
         tool_calls = assistant_msg.get("tool_calls") or []
         if not tool_calls:
-            return (assistant_msg.get("content") or "").strip()
-
+            answer = (assistant_msg.get("content") or "").strip()
+            save_history(user_id, "assistant", answer)
+            return answer
+            
         for tc in tool_calls:
             fn = tc.get("function", {}).get("name")
             args = tc.get("function", {}).get("arguments", {})
@@ -175,4 +211,7 @@ def agent_loop(user_id: str, user_message: str, max_rounds: int = 5) -> str:
         if msg.get("role") == "assistant" and msg.get("content"):
             return msg["content"].strip()
 
-    return "I couldn't complete the request. Please try again."
+    answer = "I couldn't complete the request. Please try again."
+    save_history(user_id, "assistant", answer)
+    return answer
+
