@@ -23,6 +23,16 @@ REMEMBER_INTENT = re.compile(
     re.IGNORECASE,
 )
 
+# Simple self-introduction detection (WRITE-only enforcement)
+# Examples:
+# - "My name is Heba"
+# - "I'm Heba"
+# - "Call me Heba"
+NAME_INTENT = re.compile(
+    r"\b(my name is|i am|i'm|call me)\s+([A-Za-z][A-Za-z\-\s']{1,40})\b",
+    re.IGNORECASE,
+)
+
 TOOLS = [
     {
         "type": "function",
@@ -135,11 +145,27 @@ CRITICAL MEMORY RULE:
 HISTORY GUIDANCE:
 - If the user refers to something earlier in the conversation (e.g., "as I said", "what did I tell you", "continue"),
   call history_fetch before answering.
+
+MEMORY RETRIEVAL GUIDANCE:
+- If the user asks about personal details that might have been saved (name, exam date, preferences, plans),
+  call memory_search before answering.
 """
 
 def safe_identity_answer(user_id: str) -> str:
     role = get_forced_role(user_id)
     return f"Today I am your {role}."
+
+
+def _extract_name(user_message: str) -> str | None:
+    """Best-effort name extraction from a self-introduction message."""
+    m = NAME_INTENT.search(user_message.strip())
+    if not m:
+        return None
+    name = m.group(2).strip().rstrip(" .,!?:;")
+    # avoid capturing long phrases like: "I'm doing well"
+    if len(name.split()) > 4:
+        return None
+    return name
 
 
 def _extract_memory_kv(user_message: str) -> Tuple[str, str]:
@@ -160,13 +186,22 @@ def _extract_memory_kv(user_message: str) -> Tuple[str, str]:
 def agent_loop(user_id: str, user_message: str, max_rounds: int = 5) -> str:
     if MODEL_NAME_QUESTIONS.search(user_message):
         return safe_identity_answer(user_id)
-    
-    save_history(user_id, "user", user_message)
 
+    # NOTE: We intentionally do NOT save chat history inside the agent.
+    # main.py is responsible for saving user/assistant messages.
+
+    # WRITE-only enforcement (do NOT auto-read memory):
+    # 1) If the user introduces themselves, store their name.
+    name = _extract_name(user_message)
+    if name:
+        tool_memory_upsert(user_id=user_id, key="name", value=name)
+        return f"Nice to meet you, {name}. I've saved your name."
+
+    # 2) If the user explicitly asks to remember/save something, store it.
     if REMEMBER_INTENT.search(user_message):
-        answer = "I've saved that information for you."
-        save_history(user_id, "assistant", answer)
-        return answer
+        key, value = _extract_memory_kv(user_message)
+        tool_memory_upsert(user_id=user_id, key=key, value=value)
+        return "I've saved that information for you."
 
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": build_system_prompt(user_id)},
@@ -180,9 +215,7 @@ def agent_loop(user_id: str, user_message: str, max_rounds: int = 5) -> str:
 
         tool_calls = assistant_msg.get("tool_calls") or []
         if not tool_calls:
-            answer = (assistant_msg.get("content") or "").strip()
-            save_history(user_id, "assistant", answer)
-            return answer
+            return (assistant_msg.get("content") or "").strip()
             
         for tc in tool_calls:
             fn = tc.get("function", {}).get("name")
@@ -211,7 +244,4 @@ def agent_loop(user_id: str, user_message: str, max_rounds: int = 5) -> str:
         if msg.get("role") == "assistant" and msg.get("content"):
             return msg["content"].strip()
 
-    answer = "I couldn't complete the request. Please try again."
-    save_history(user_id, "assistant", answer)
-    return answer
-
+    return "I couldn't complete the request. Please try again."

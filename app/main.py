@@ -1,8 +1,9 @@
 from fastapi import FastAPI
+from datetime import datetime
+
 from .models import ChatRequest, ChatResponse, AdminRoleRequest
 from .agent import agent_loop, save_history
-from .db import admin_roles_col,history_col
-from datetime import datetime
+from .db import admin_roles_col, history_col
 
 app = FastAPI(title="Ollama + MongoDB Atlas Role-Based Agent (Modular)")
 
